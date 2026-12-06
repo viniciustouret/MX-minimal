@@ -1,0 +1,45 @@
+name: Build MX Minimal Docker ISO
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Optional release tag (defaults to mx-<version>-<date>)"
+        required: false
+        default: ""
+  schedule:
+    # Weekly check every Monday at 04:00 UTC to pick up MX point releases & security updates
+    - cron: "0 4 * * 1"
+
+permissions:
+  contents: write
+
+jobs:
+  check-and-build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check latest MX Linux release
+        id: mx_release
+        run: |
+          source config.env
+          DETECTED="$(./scripts/check-mx-release.sh || echo "MX-${MX_VERSION}")"
+          echo "detected=${DETECTED}" >> "$GITHUB_OUTPUT"
+          echo "Detected MX Linux release: ${DETECTED}"
+
+      - name: Build ISO inside Debian Trixie container
+        run: |
+          chmod +x build.sh scripts/*.sh
+          ./build.sh
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.release_tag || format('{0}-minimal-{1}', steps.mx_release.outputs.detected, github.run_number) }}
+          name: "${{ steps.mx_release.outputs.detected }} Minimal (SysVinit + SSH + Docker)"
+          generate_release_notes: true
+          files: |
+            out/*.iso
+            out/*.iso.sha256
