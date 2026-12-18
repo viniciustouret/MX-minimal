@@ -560,28 +560,121 @@ mksquashfs "${CHROOT_DIR}" "${ISO_DIR}/live/filesystem.squashfs" \
     -e 'sys/*' \
     -e 'run/*'
 
-log "Step 7/7: Creating bootable BIOS + UEFI hybrid ISO..."
+log "Step 7/7: Creating bootable BIOS + UEFI hybrid ISO (Debian-live layout, Ventoy-friendly)..."
+# NOTE: we deliberately do NOT use grub-mkrescue. Its embedded GRUB locates its
+# config by searching devices, and the ISO's grub.cfg never pinned $root, so under
+# Ventoy (where the ISO is a virtual/hooked device) GRUB could pick up the wrong
+# device/menu and auto-boot whatever was first. Instead we use the same layout as
+# official Debian live ISOs: ISOLINUX for BIOS, a standalone GRUB EFI image that
+# searches for a marker file unique to THIS build, and an explicit xorriso layout.
+
+BOOT_ID="mx-minimal-${MX_POINT_VERSION}-${BUILD_DATE}-$(head -c 8 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+mkdir -p "${ISO_DIR}/.disk" "${ISO_DIR}/isolinux" "${ISO_DIR}/EFI/boot"
+echo "MX Linux ${MX_POINT_VERSION} Minimal ${ARCH} ${BUILD_DATE}" > "${ISO_DIR}/.disk/info"
+echo "${BOOT_ID}" > "${ISO_DIR}/.disk/${BOOT_ID}"
+
+KERNEL_PARAMS="boot=live components quiet loglevel=3"
+
+# --- UEFI: GRUB config on the ISO (re-pins $root to this ISO before anything else) ---
 cat > "${ISO_DIR}/boot/grub/grub.cfg" <<EOF
+search --no-floppy --set=root --file /.disk/${BOOT_ID}
+set prefix=(\$root)/boot/grub
+
+insmod all_video
+insmod gfxterm
+terminal_output console
+
 set default=0
-set timeout=5
+set timeout=10
 
 menuentry "MX Linux ${MX_VERSION} (Minimal)" {
-    linux /live/vmlinuz boot=live components quiet loglevel=3
-    initrd /live/initrd
+    linux (\$root)/live/vmlinuz ${KERNEL_PARAMS}
+    initrd (\$root)/live/initrd
 }
 
 menuentry "MX Linux ${MX_VERSION} (Minimal - Boot to RAM)" {
-    linux /live/vmlinuz boot=live components toram quiet loglevel=3
-    initrd /live/initrd
+    linux (\$root)/live/vmlinuz ${KERNEL_PARAMS} toram
+    initrd (\$root)/live/initrd
 }
 
 menuentry "MX Linux ${MX_VERSION} (Minimal - Serial Console)" {
-    linux /live/vmlinuz boot=live components console=tty0 console=ttyS0,115200n8
-    initrd /live/initrd
+    linux (\$root)/live/vmlinuz boot=live components console=tty0 console=ttyS0,115200n8
+    initrd (\$root)/live/initrd
 }
 EOF
 
-grub-mkrescue -o "${ISO_FILE}" "${ISO_DIR}" -- -volid "${ISO_VOLUME_ID}"
+# Tiny embedded config for the standalone EFI binary: find THIS iso, then hand off.
+cat > "${BUILD_DIR}/grub-embed.cfg" <<EOF
+search --no-floppy --set=root --file /.disk/${BOOT_ID}
+set prefix=(\$root)/boot/grub
+configfile (\$root)/boot/grub/grub.cfg
+EOF
+
+grub-mkstandalone \
+    --format=x86_64-efi \
+    --output="${ISO_DIR}/EFI/boot/bootx64.efi" \
+    --locales="" \
+    --fonts="" \
+    --modules="part_gpt part_msdos fat iso9660 search search_fs_file linux normal configfile all_video gfxterm echo test" \
+    "boot/grub/grub.cfg=${BUILD_DIR}/grub-embed.cfg"
+
+# FAT image used as the El Torito UEFI boot image and as the appended ESP
+EFI_IMG="${ISO_DIR}/boot/grub/efi.img"
+EFI_SIZE_KB=$(( $(du -k "${ISO_DIR}/EFI/boot/bootx64.efi" | cut -f1) + 1024 ))
+rm -f "${EFI_IMG}"
+mkfs.vfat -C "${EFI_IMG}" "${EFI_SIZE_KB}" >/dev/null
+mmd -i "${EFI_IMG}" ::/EFI ::/EFI/boot
+mcopy -i "${EFI_IMG}" "${ISO_DIR}/EFI/boot/bootx64.efi" ::/EFI/boot/bootx64.efi
+
+# --- BIOS: ISOLINUX ---
+cp /usr/lib/ISOLINUX/isolinux.bin "${ISO_DIR}/isolinux/"
+for c32 in ldlinux.c32 libcom32.c32 libutil.c32 menu.c32; do
+    cp "/usr/lib/syslinux/modules/bios/${c32}" "${ISO_DIR}/isolinux/"
+done
+
+cat > "${ISO_DIR}/isolinux/isolinux.cfg" <<EOF
+UI menu.c32
+PROMPT 0
+TIMEOUT 100
+DEFAULT live
+MENU TITLE MX Linux ${MX_VERSION} (${MX_CODENAME}) Minimal
+
+LABEL live
+    MENU LABEL MX Linux ${MX_VERSION} (Minimal)
+    KERNEL /live/vmlinuz
+    APPEND initrd=/live/initrd ${KERNEL_PARAMS}
+
+LABEL toram
+    MENU LABEL MX Linux ${MX_VERSION} (Minimal - Boot to RAM)
+    KERNEL /live/vmlinuz
+    APPEND initrd=/live/initrd ${KERNEL_PARAMS} toram
+
+LABEL serial
+    MENU LABEL MX Linux ${MX_VERSION} (Minimal - Serial Console)
+    KERNEL /live/vmlinuz
+    APPEND initrd=/live/initrd boot=live components console=tty0 console=ttyS0,115200n8
+EOF
+
+# --- Assemble hybrid ISO (same xorriso recipe Debian live images use) ---
+rm -f "${ISO_FILE}"
+xorriso -as mkisofs \
+    -iso-level 3 \
+    -full-iso9660-filenames \
+    -joliet -joliet-long \
+    -rational-rock \
+    -volid "${ISO_VOLUME_ID}" \
+    -appid "MX Linux ${MX_POINT_VERSION} Minimal" \
+    -isohybrid-mbr /usr/lib/ISOLINUX/isohdpfx.bin \
+    -eltorito-boot isolinux/isolinux.bin \
+    -eltorito-catalog isolinux/boot.cat \
+    -no-emul-boot -boot-load-size 4 -boot-info-table \
+    -eltorito-alt-boot \
+    -e boot/grub/efi.img \
+    -no-emul-boot \
+    -isohybrid-gpt-basdat \
+    -append_partition 2 0xef "${EFI_IMG}" \
+    -output "${ISO_FILE}" \
+    "${ISO_DIR}"
 
 (cd "${OUT_DIR}" && sha256sum "$(basename "${ISO_FILE}")" > "$(basename "${ISO_FILE}").sha256")
 
